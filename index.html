@@ -7,6 +7,15 @@
 <meta name="theme-color" content="#14232E">
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js" crossorigin="anonymous"></script>
+<style>
+#auth{position:fixed;inset:0;z-index:50;background:var(--bg);overflow:auto;padding:max(24px,env(safe-area-inset-top,0px)) 20px 24px}
+#auth .box{max-width:380px;margin:8vh auto 0}
+#auth h2{font-size:24px;margin:0 0 4px}
+#auth form{margin-top:16px}
+#auth .err{color:var(--exp);font-size:14px;min-height:20px}
+#auth .ok{color:var(--inc);font-size:14px}
+</style>
 <title>Os meus números</title>
 <style>
 :root{--bg:#EEF2F4;--card:#fff;--ink:#14232E;--mut:#526371;--line:#D7E0E5;--exp:#C8432F;--inc:#1F7A5C;--inv:#2A5BD7;--acc:#14232E;
@@ -81,6 +90,18 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 <button role="tab" data-v="metas" aria-selected="false">Metas</button>
 </div></nav>
 
+<div id="auth" class="hidden"><div class="box">
+<h2>Os meus números</h2>
+<div class="mut">Entra para guardares os teus dados online e os teres em qualquer dispositivo.</div>
+<form id="af">
+<input name="e" type="email" autocomplete="email" placeholder="Email" required>
+<input name="p" type="password" autocomplete="current-password" placeholder="Palavra-passe (mín. 6 caracteres)" required minlength="6">
+<div id="amsg" class="err" aria-live="polite"></div>
+<button class="primary" id="ain">Entrar</button>
+<button type="button" class="lnk" id="aup" style="width:100%">Criar conta</button>
+<button type="button" class="lnk" id="arec" style="width:100%">Esqueci-me da palavra-passe</button>
+</form></div></div>
+
 <script>
 const CATS={despesa:["Casa","Alimentação","Transportes","Lazer","Saúde","Subscrições","Outros"],
 receita:["Salário","Extra","Outros"],
@@ -93,7 +114,9 @@ const accName=id=>(S.accs.find(a=>a.id===id)||S.accs[0]).name;
 const opts=sel=>S.accs.map(a=>`<option value="${a.id}" ${a.id===sel?"selected":""}>${esc(a.name)}</option>`).join("");
 function balances(upto){const b={};S.accs.forEach(a=>b[a.id]=a.open||0);S.tx.filter(t=>!upto||t.date<=ymd(upto)).concat(gen(new Date(2000,0,1),upto||new Date())).forEach(t=>{const f=t.acc||"ordem",m=t.amount;if(!(f in b))return;if(t.type==="receita")b[f]+=m;else{b[f]-=m;const to=t.to||(t.type==="investimento"?"invest":null);if(to&&to in b)b[to]+=m}});return b}
 const fmt=n=>new Intl.NumberFormat("pt-PT",{style:"currency",currency:"EUR"}).format(n||0);
+const SB_URL="https://ntznfqjihakraezuggef.supabase.co",SB_KEY="sb_publishable_-KRYks5ZYJHZE_eICCapNg_P7KOWm0w";
 const KEY="financas_v1";
+let sb=null,user=null,pushT=null,pending=false,syncTxt="";
 let S={tx:[],goals:[],rec:[]},view="resumo",filt="todos",accView=null,accN=8,showAll=false,editing=null,type="despesa",cur=new Date();cur.setDate(1);
 try{const r=localStorage.getItem(KEY);if(r)S=JSON.parse(r)}catch(e){}
 function clean(a){return Array.isArray(a)?a.filter(x=>x&&typeof x==="object"&&typeof x.date==="string"&&typeof x.amount==="number"&&isFinite(x.amount)&&["despesa","receita","investimento","transferencia"].includes(x.type)):[]}
@@ -101,7 +124,55 @@ if(!S||typeof S!=="object"||Array.isArray(S))S={};S.tx=clean(S.tx);S.goals=Array
 S.tx.concat(S.rec).forEach(x=>{if(x.cat==="Alimentação"&&x.sub==="Restaurantes e cafés")x.cat="Lazer"});
 const DEF=[{id:"ordem",name:"Conta à ordem",open:0},{id:"poupanca",name:"Poupança",open:0},{id:"invest",name:"Investimento",open:0}];
 S.accs=S.accs||DEF;S.budgets=S.budgets||{};S.vals=S.vals||[];
-const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}};
+const save=quiet=>{if(!quiet){S.updatedAt=Date.now();if(user)S.owner=user.id}try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}if(!quiet)push()};
+const stat=t=>{syncTxt=t;const e=document.getElementById("sync");if(e)e.textContent=t};
+const hasData=o=>!!o&&((o.tx&&o.tx.length)||(o.rec&&o.rec.length)||(o.goals&&o.goals.length)||(o.vals&&o.vals.length)||Object.keys(o.budgets||{}).length||(o.accs||[]).some(a=>a.open));
+function push(now){clearTimeout(pushT);if(!sb||!user)return Promise.resolve();pending=true;
+ const run=async()=>{try{const r=await sb.from("dados").upsert({user_id:user.id,estado:S,atualizado_em:new Date().toISOString()});if(r.error)throw r.error;pending=false;stat("Sincronizado ✓")}catch(e){stat("Por sincronizar (sem ligação)")}};
+ if(now)return run();pushT=setTimeout(run,800);return Promise.resolve()}
+function adoptRemote(r){r.owner=user.id;S=r;S.tx=clean(S.tx);S.goals=Array.isArray(S.goals)?S.goals:[];S.rec=Array.isArray(S.rec)?S.rec:[];S.accs=S.accs||JSON.parse(JSON.stringify(DEF));S.budgets=S.budgets||{};S.vals=S.vals||[];save(1);render()}
+async function pull(){
+ if(!sb||!user)return;
+ let r;try{r=await sb.from("dados").select("estado").eq("user_id",user.id).maybeSingle();if(r.error)throw r.error}catch(e){stat("Sem ligação · a usar dados deste dispositivo");return}
+ const remote=r.data&&r.data.estado;
+ if(S.owner&&S.owner!==user.id){S={tx:[],goals:[],rec:[],accs:JSON.parse(JSON.stringify(DEF)),budgets:{},vals:[]}}
+ const localHas=hasData(S);
+ if(!hasData(remote)){S.owner=user.id;save(1);if(localHas||pending)await push(1);else stat("Sincronizado ✓");render();return}
+ if(!localHas){adoptRemote(remote);stat("Sincronizado ✓");return}
+ if(S.owner===user.id){if((remote.updatedAt||0)>(S.updatedAt||0)){adoptRemote(remote);stat("Sincronizado ✓")}else await push(1);return}
+ if(confirm("Já tens dados guardados na tua conta e também neste dispositivo.\n\nOK = usar os dados da conta (os deste dispositivo são substituídos).\nCancelar = enviar os deste dispositivo para a conta (os da conta são substituídos).")){adoptRemote(remote);stat("Sincronizado ✓")}
+ else{S.owner=user.id;save();await push(1)}}
+const amsg=(t,ok)=>{const m=document.getElementById("amsg");m.className=ok?"ok":"err";m.textContent=t};
+const showAuth=()=>document.getElementById("auth").classList.remove("hidden");
+const hideAuth=()=>document.getElementById("auth").classList.add("hidden");
+async function initAuth(){
+ const ok=window.supabase&&/^https:\/\//.test(SB_URL)&&SB_KEY.length>20;
+ if(!ok)return;
+ sb=supabase.createClient(SB_URL,SB_KEY);
+ sb.auth.onAuthStateChange(async(ev,ss)=>{
+  if(ev==="PASSWORD_RECOVERY"){const p=prompt("Escolhe a nova palavra-passe (mín. 6 caracteres):");if(p&&p.length>=6){const r=await sb.auth.updateUser({password:p});alert(r.error?"Não foi possível alterar: "+r.error.message:"Palavra-passe alterada.")}}
+  if(ev==="SIGNED_OUT"){user=null}});
+ try{const g=await sb.auth.getSession();if(g.data.session){user=g.data.session.user;hideAuth();render();pull();return}}
+ catch(e){if(S.owner){user={id:S.owner,email:""};hideAuth();stat("Sem ligação · a usar dados deste dispositivo");return}}
+ showAuth();
+ const f=document.getElementById("af"),go=async mode=>{
+  const e=f.elements.e.value.trim(),p=f.elements.p.value;if(!e||p.length<6){amsg("Indica o email e uma palavra-passe com pelo menos 6 caracteres.");return}
+  amsg("A processar…",1);
+  try{
+   if(mode==="up"){const r=await sb.auth.signUp({email:e,password:p,options:{emailRedirectTo:location.origin+location.pathname}});if(r.error)throw r.error;
+    if(!r.data.session){amsg("Conta criada. Abre o email de confirmação e depois volta aqui para entrar.",1);return}
+    user=r.data.session.user}
+   else{const r=await sb.auth.signInWithPassword({email:e,password:p});if(r.error)throw r.error;user=r.data.user}
+   f.reset();amsg("");hideAuth();render();pull()}
+  catch(x){amsg(/invalid|credentials/i.test(x.message)?"Email ou palavra-passe incorretos.":/registered|exists/i.test(x.message)?"Este email já tem conta. Usa Entrar.":x.message)}};
+ f.onsubmit=ev=>{ev.preventDefault();go("in")};
+ document.getElementById("aup").onclick=()=>go("up");
+ document.getElementById("arec").onclick=async()=>{const e=f.elements.e.value.trim();if(!e){amsg("Escreve o teu email em cima e volta a tocar aqui.");return}
+  const r=await sb.auth.resetPasswordForEmail(e,{redirectTo:location.origin+location.pathname});amsg(r.error?r.error.message:"Enviámos-te um email para escolheres nova palavra-passe.",!r.error)};
+ document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&user)pull();else if(pending)push(1)});
+ window.addEventListener("online",()=>{if(user&&pending)push(1)})}
+async function logout(){if(pending){await push(1);if(pending&&!confirm("Há alterações que ainda não foram enviadas. Se saíres agora, perdem-se. Sair mesmo assim?"))return}
+ try{await sb.auth.signOut()}catch(e){}try{localStorage.removeItem(KEY)}catch(e){}location.reload()}
 const uid=()=>Math.random().toString(36).slice(2,9);
 const ym=d=>d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0");
 const today=()=>ymd(new Date());
@@ -143,7 +214,8 @@ function resumo(){
  <div class="tools"><button id="bkp">Guardar cópia (ficheiro)</button><button id="impf">Importar ficheiro</button></div>
  <div class="tools" style="margin-top:8px"><button id="exp">Copiar como texto</button><button id="imp">Colar texto</button></div>
  <input type="file" id="file" accept=".json,application/json" hidden>
- <div class="mut" style="margin-top:8px">${S.lastBackup?"Última cópia: "+(days===0?"hoje":"há "+days+" dias"):"Ainda sem cópia de segurança."}</div>`;
+ <div class="mut" style="margin-top:8px">${S.lastBackup?"Última cópia: "+(days===0?"hoje":"há "+days+" dias"):"Ainda sem cópia de segurança."}</div>
+ ${user?`<div class="flex mut" style="margin-top:14px"><span id="sync">${syncTxt}</span><span>${esc(user.email||"")}</span></div><div class="tools" style="margin-top:8px"><button id="logout">Terminar sessão</button></div>`:""}`;
 }
 
 function movs(){
@@ -239,7 +311,7 @@ function calc(s){s=String(s==null?"":s).replace(/\s/g,"").replace(/,/g,".").repl
  let r=nums[0];ops.forEach((o,i)=>{r=o==="+"?r+nums[i+1]:r-nums[i+1]});
  return Math.round(r*100)/100+0}
 function backup(){S.lastBackup=Date.now();save();const bl=new Blob([JSON.stringify(S)],{type:"application/json"}),a=document.createElement("a");a.href=URL.createObjectURL(bl);a.download="numeros-"+today()+".json";document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1500);render()}
-function adopt(o){S=o;S.tx=clean(S.tx);S.goals=Array.isArray(S.goals)?S.goals:[];S.rec=Array.isArray(S.rec)?S.rec:[];S.accs=S.accs||DEF;S.budgets=S.budgets||{};S.vals=S.vals||[];save();render()}
+function adopt(o){S=o;if(user)S.owner=user.id;S.tx=clean(S.tx);S.goals=Array.isArray(S.goals)?S.goals:[];S.rec=Array.isArray(S.rec)?S.rec:[];S.accs=S.accs||DEF;S.budgets=S.budgets||{};S.vals=S.vals||[];save();render()}
 function bind(){
  document.querySelectorAll('.seg input[name=t]').forEach(r=>r.onchange=()=>{type=r.value;render()});
  const f=document.getElementById("f");
@@ -285,6 +357,7 @@ function bind(){
  document.querySelectorAll("[data-add]").forEach(b=>b.onclick=()=>{
   const v=calc(document.getElementById("a"+b.dataset.add).value);if(!v)return;
   S.goals.find(x=>x.id===b.dataset.add).saved+=v;save();render()});
+ const lo=document.getElementById("logout");if(lo)lo.onclick=logout;
  const ex=document.getElementById("exp"),im=document.getElementById("imp");
  if(ex)ex.onclick=()=>{S.lastBackup=Date.now();save();const j=JSON.stringify(S);
   navigator.clipboard?.writeText(j).then(()=>alert("Dados copiados. Cola-os num sítio seguro (notas, email)."),()=>prompt("Copia os teus dados:",j))};
@@ -296,6 +369,7 @@ document.getElementById("prev").onclick=()=>{cur.setMonth(cur.getMonth()-1);rend
 document.getElementById("next").onclick=()=>{cur.setMonth(cur.getMonth()+1);render()};
 try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist()}catch(e){}
 render();
+initAuth();
 </script>
 <script>
 if("serviceWorker" in navigator&&location.protocol.startsWith("http")){window.addEventListener("load",()=>{try{navigator.serviceWorker.register("sw.js").catch(()=>{})}catch(e){}})}
